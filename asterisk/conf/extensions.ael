@@ -1,0 +1,268 @@
+/*
+ * ============================================================
+ * extensions.ael — Dialplan AEL Multi-Tenant
+ *
+ * ARQUITECTURA DE AISLAMIENTO:
+ *   - Cada tenant tiene su contexto: tenant_{tenant_id}
+ *   - Las extensiones en Asterisk se registran como:
+ *     {tenant_id}_{extension}  (ej: empresa_a_101)
+ *   - El usuario solo ve/marca: 101
+ *   - Los contextos NUNCA se mezclan entre sí
+ *
+ * FLUJO DE LLAMADA:
+ *   Kamailio → agrega X-Tenant-ID → Asterisk
+ *   Asterisk lee X-Tenant-ID → deriva al contexto correcto
+ * ============================================================
+ */
+
+// ── Contexto global (no contiene lógica de tenant) ─────────
+context globals {
+    RECORDING_DIR=/var/spool/asterisk/monitor;
+    VOICEMAIL_DOMAIN=pbx.local;
+}
+
+// ── Contexto de entrada desde Kamailio ─────────────────────
+// Kamailio envía todas las llamadas aquí con header X-Tenant-ID
+context from-kamailio {
+    // Extraer tenant_id del header SIP inyectado por Kamailio
+    _. => {
+        Set(TENANT_ID=${PJSIP_HEADER(read,X-Tenant-ID)});
+
+        if ("${TENANT_ID}" = "") {
+            NoOp(ADVERTENCIA: Llamada sin X-Tenant-ID - rechazando);
+            Hangup(403);
+        }
+
+        NoOp(Llamada entrante - Tenant: ${TENANT_ID} - Destino: ${EXTEN});
+
+        // Derivar al contexto del tenant correspondiente
+        Goto(tenant_${TENANT_ID},${EXTEN},1);
+    }
+}
+
+// ── Contexto de entrada DID/PSTN ───────────────────────────
+// Llamadas entrantes desde troncales SIP (tenant a través de DID)
+context from-pstn {
+    _. => {
+        // Buscar tenant por DID en la BD via AGI
+        AGI(lookup-tenant-by-did.agi,${EXTEN});
+
+        if ("${TENANT_ID}" = "") {
+            NoOp(DID ${EXTEN} no configurado en ningún tenant);
+            Hangup(404);
+        }
+
+        Goto(tenant_${TENANT_ID},s,1);
+    }
+}
+
+// ============================================================
+// MACRO: Lógica de llamada interna entre extensiones del tenant
+// Uso: &call-internal(tenant_id, extension)
+// ============================================================
+macro call-internal(tenant_id, exten) {
+    Set(FULL_ENDPOINT=${tenant_id}_${exten});
+    NoOp(Llamando a endpoint: ${FULL_ENDPOINT} en tenant: ${tenant_id});
+
+    // Verificar si la extensión existe y está registrada
+    Set(EP_STATE=${PJSIP_AOR(${FULL_ENDPOINT},contact)});
+
+    if ("${EP_STATE}" = "") {
+        // La extensión no está registrada — ir a voicemail
+        NoOp(Extensión ${exten} no registrada en tenant ${tenant_id});
+        VoiceMail(${tenant_id}_${exten}@${tenant_id},u);
+        return;
+    }
+
+    // Intentar llamar — con grabación si está habilitada
+    Set(MONITOR_ENABLED=${DB(tenant/${tenant_id}/recording_enabled)});
+
+    if ("${MONITOR_ENABLED}" = "1") {
+        Set(MONITOR_FILE=${RECORDING_DIR}/${tenant_id}/${STRFTIME(${EPOCH},%Y%m%d-%H%M%S)}-${CHANNEL}-${FULL_ENDPOINT});
+        MixMonitor(${MONITOR_FILE}.wav,b);
+    }
+
+    Dial(PJSIP/${FULL_ENDPOINT},30,tTkK);
+
+    // Manejo post-dial
+    if ("${DIALSTATUS}" = "BUSY") {
+        VoiceMail(${tenant_id}_${exten}@${tenant_id},b);
+    } else if ("${DIALSTATUS}" = "NOANSWER") {
+        VoiceMail(${tenant_id}_${exten}@${tenant_id},u);
+    }
+}
+
+// ============================================================
+// MACRO: IVR principal del tenant
+// Lee la configuración de IVR desde la BD
+// ============================================================
+macro tenant-ivr(tenant_id, ivr_id) {
+    // El AGI lee el IVR de la BD y lo ejecuta dinámicamente
+    AGI(pbx-ivr.agi,${tenant_id},${ivr_id});
+}
+
+// ============================================================
+// MACRO: Horario de atención
+// Retorna: OPEN / CLOSED / HOLIDAY
+// ============================================================
+macro check-schedule(tenant_id) {
+    AGI(check-schedule.agi,${tenant_id});
+    // SCHEDULE_STATUS seteado por el AGI: OPEN | CLOSED | HOLIDAY
+}
+
+// ============================================================
+// CONTEXTO PLANTILLA: tenant_EMPRESA_A
+// Este contexto se genera automáticamente por el backend
+// cuando se crea un tenant. Aquí se muestra el template base.
+// ============================================================
+context tenant_empresa_a {
+
+    // ── IVR de entrada (llamadas externas al DID del tenant) ──
+    s => {
+        Answer();
+        Wait(1);
+        &check-schedule(empresa_a);
+
+        if ("${SCHEDULE_STATUS}" = "CLOSED") {
+            // Fuera de horario → reproducir mensaje y voicemail
+            Playback(${DB(tenant/empresa_a/closed_message)});
+            VoiceMail(empresa_a_general@empresa_a,u);
+            Hangup();
+        } else if ("${SCHEDULE_STATUS}" = "HOLIDAY") {
+            Playback(${DB(tenant/empresa_a/holiday_message)});
+            VoiceMail(empresa_a_general@empresa_a,u);
+            Hangup();
+        }
+
+        // Ejecutar IVR principal del tenant
+        &tenant-ivr(empresa_a, main);
+        Hangup();
+    }
+
+    // ── Extensiones internas (100-199) ──────────────────────
+    _1XX => {
+        NoOp(Llamada interna en empresa_a: ${EXTEN});
+        &call-internal(empresa_a, ${EXTEN});
+        Hangup();
+    }
+
+    // ── Colas de atención ───────────────────────────────────
+    // El backend genera colas con nombre: {tenant_id}_{queue_name}
+    _queue_. => {
+        Set(QUEUE_NAME=empresa_a_${EXTEN:6});
+        NoOp(Entrando a cola: ${QUEUE_NAME});
+        Set(CALLERID(name)=Llamada en espera);
+        Queue(${QUEUE_NAME},tT,,,300);
+
+        if ("${QUEUESTATUS}" = "TIMEOUT") {
+            VoiceMail(empresa_a_general@empresa_a,u);
+        }
+        Hangup();
+    }
+
+    // ── Acceso a buzón de voz ────────────────────────────────
+    // Marcar *101 para acceder al voicemail de la ext 101
+    _*1XX => {
+        Set(VM_EXTEN=${EXTEN:1});
+        NoOp(Acceso a voicemail empresa_a ext ${VM_EXTEN});
+        VoiceMailMain(empresa_a_${VM_EXTEN}@empresa_a,s);
+        Hangup();
+    }
+
+    // ── Interceptar llamada (*8 + extensión) ────────────────
+    _*8_1XX => {
+        Set(PICKUP_EXTEN=${EXTEN:2});
+        NoOp(Interceptando ext empresa_a_${PICKUP_EXTEN});
+        Pickup(empresa_a_${PICKUP_EXTEN}@tenant_empresa_a);
+        Hangup();
+    }
+
+    // ── Click-to-call desde el panel web ────────────────────
+    _clicktocall_. => {
+        Set(AGENT_EXTEN=${EXTEN:11});
+        Set(TARGET_NUMBER=${ARG1});
+        NoOp(Click-to-call: ${AGENT_EXTEN} → ${TARGET_NUMBER});
+        Dial(PJSIP/empresa_a_${AGENT_EXTEN},10,tT);
+
+        if ("${DIALSTATUS}" = "ANSWER") {
+            // El agente contestó — ahora llamar al destino
+            Bridge(${ARG1});
+        }
+        Hangup();
+    }
+
+    // ── Número inválido ─────────────────────────────────────
+    i => {
+        NoOp(Extensión inválida en empresa_a: ${INVALID_EXTEN});
+        Playback(pbx-invalid);
+        Hangup();
+    }
+
+    // ── Timeout ─────────────────────────────────────────────
+    t => {
+        Hangup();
+    }
+}
+
+// ============================================================
+// CONTEXTO: tenant_empresa_b (idéntico en estructura)
+// Mismo rango de extensiones (1XX) SIN colisión con empresa_a
+// ============================================================
+context tenant_empresa_b {
+
+    s => {
+        Answer();
+        Wait(1);
+        &check-schedule(empresa_b);
+
+        if ("${SCHEDULE_STATUS}" = "CLOSED") {
+            Playback(${DB(tenant/empresa_b/closed_message)});
+            VoiceMail(empresa_b_general@empresa_b,u);
+            Hangup();
+        }
+
+        &tenant-ivr(empresa_b, main);
+        Hangup();
+    }
+
+    // MISMO RANGO _1XX — SIN colisión porque el contexto es diferente
+    _1XX => {
+        NoOp(Llamada interna en empresa_b: ${EXTEN});
+        &call-internal(empresa_b, ${EXTEN});
+        Hangup();
+    }
+
+    _queue_. => {
+        Set(QUEUE_NAME=empresa_b_${EXTEN:6});
+        Queue(${QUEUE_NAME},tT,,,300);
+        Hangup();
+    }
+
+    _*1XX => {
+        Set(VM_EXTEN=${EXTEN:1});
+        VoiceMailMain(empresa_b_${VM_EXTEN}@empresa_b,s);
+        Hangup();
+    }
+
+    i => {
+        Playback(pbx-invalid);
+        Hangup();
+    }
+
+    t => { Hangup(); }
+}
+
+// ── Contexto para softphone WebRTC (Fase 4) ────────────────
+context webrtc-internal {
+    // Los softphones WebRTC se registran con transport-wss
+    // y se enrutan al contexto del tenant correspondiente
+    _. => {
+        Set(TENANT_ID=${PJSIP_HEADER(read,X-Tenant-ID)});
+
+        if ("${TENANT_ID}" = "") {
+            Hangup(403);
+        }
+
+        Goto(tenant_${TENANT_ID},${EXTEN},1);
+    }
+}

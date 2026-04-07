@@ -1,0 +1,33 @@
+# Entorno
+.env
+*.local
+
+# Datos de volúmenes Docker
+data/
+logs/
+
+# Node.js (Fase 2)
+node_modules/
+dist/
+build/
+*.log
+npm-debug.log*
+
+# Frontend (Fase 3)
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+
+# Certificados TLS
+*.pem
+*.crt
+*.key
+*.p12
+
+# Grabaciones y media (no en git)
+asterisk/sounds/custom/
+recordings/
+
+# OS
+.DS_Store
+Thumbs.db
