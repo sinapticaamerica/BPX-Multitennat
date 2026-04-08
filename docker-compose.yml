@@ -151,6 +151,84 @@ services:
       - NET_ADMIN
 
   # ──────────────────────────────────────────
+  # Backend API — Node.js + Express
+  # ──────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: pbx_backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      asterisk:
+        condition: service_started
+    environment:
+      NODE_ENV:        ${NODE_ENV:-production}
+      PORT:            3000
+      # Database
+      DB_HOST:         postgres
+      DB_PORT:         5432
+      DB_NAME:         ${POSTGRES_DB:-pbxdb}
+      DB_USER:         ${POSTGRES_USER:-pbxuser}
+      DB_PASSWORD:     ${POSTGRES_PASSWORD:-pbxpass_change_me}
+      # Redis
+      REDIS_HOST:      redis
+      REDIS_PORT:      6379
+      REDIS_PASSWORD:  ${REDIS_PASSWORD:-redispass_change_me}
+      # JWT
+      JWT_SECRET:      ${JWT_SECRET:-change_me_in_production_32chars}
+      JWT_EXPIRES_IN:  ${JWT_EXPIRES_IN:-8h}
+      # Asterisk AMI
+      AMI_HOST:        172.20.0.20
+      AMI_PORT:        5038
+      AMI_USER:        ${ASTERISK_AMI_USER:-amiuser}
+      AMI_SECRET:      ${ASTERISK_AMI_PASS:-amipass_change_me}
+      # Asterisk ARI
+      ARI_URL:         http://172.20.0.20:8088
+      ARI_USER:        ${ASTERISK_ARI_USER:-ariuser}
+      ARI_SECRET:      ${ASTERISK_ARI_PASS:-aripass_change_me}
+      # SIP
+      SIP_REALM:       ${ASTERISK_DOMAIN:-pbx.local}
+      # Grabaciones
+      RECORDINGS_DIR:  /var/spool/asterisk/monitor
+      # CORS
+      CORS_ORIGIN:     ${CORS_ORIGIN:-*}
+    volumes:
+      - asterisk_recordings:/var/spool/asterisk/monitor:ro
+    ports:
+      - "3000:3000"
+    networks:
+      pbx_net:
+        ipv4_address: 172.20.0.50
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ──────────────────────────────────────────
+  # Frontend — React + Vite + Nginx
+  # ──────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: pbx_frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "80:80"
+    networks:
+      pbx_net:
+        ipv4_address: 172.20.0.60
+
+  # ──────────────────────────────────────────
   # PgAdmin (desarrollo) — opcional
   # ──────────────────────────────────────────
   pgadmin:
