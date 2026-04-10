@@ -1,0 +1,33 @@
+[Unit]
+Description=Asterisk PBX
+Documentation=https://wiki.asterisk.org
+After=network.target postgresql.service redis-server.service
+Wants=network.target
+
+[Service]
+Type=simple
+User=asterisk
+Group=asterisk
+Environment=HOME=/var/lib/asterisk
+
+ExecStartPre=/bin/sleep 3
+ExecStart=/usr/sbin/asterisk -f -C /etc/asterisk/asterisk.conf
+ExecStop=/usr/sbin/asterisk -rx "core stop gracefully"
+ExecReload=/usr/sbin/asterisk -rx "core reload"
+
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=30
+
+# Recursos
+LimitNOFILE=65536
+LimitNPROC=4096
+
+# Logs
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=asterisk
+
+[Install]
+WantedBy=multi-user.target

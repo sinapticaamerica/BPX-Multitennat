@@ -1,0 +1,36 @@
+[Unit]
+Description=Kamailio SIP Proxy
+Documentation=https://www.kamailio.org/wiki
+After=network.target postgresql.service asterisk.service
+Wants=network.target
+
+[Service]
+Type=forking
+PIDFile=/run/kamailio/kamailio.pid
+User=kamailio
+Group=kamailio
+
+EnvironmentFile=-/etc/default/kamailio
+
+ExecStartPre=/bin/mkdir -p /run/kamailio
+ExecStartPre=/bin/chown kamailio:kamailio /run/kamailio
+ExecStartPre=/usr/sbin/kamailio -c -f /etc/kamailio/kamailio.cfg
+ExecStart=/usr/sbin/kamailio -P /run/kamailio/kamailio.pid \
+    -f /etc/kamailio/kamailio.cfg \
+    -m 128 -M 12
+
+ExecReload=/bin/kill -HUP $MAINPID
+
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=30
+
+LimitNOFILE=65536
+LimitNPROC=4096
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kamailio
+
+[Install]
+WantedBy=multi-user.target

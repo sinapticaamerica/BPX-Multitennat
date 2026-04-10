@@ -1,0 +1,31 @@
+[Unit]
+Description=PBX Backend API (Node.js)
+Documentation=https://github.com/sinapticaamerica/BPX-Multitennat
+After=network.target postgresql.service redis-server.service asterisk.service
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/pbx/backend
+
+EnvironmentFile=/opt/pbx/backend/.env
+
+ExecStart=/usr/bin/node src/index.js
+
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=30
+
+# Seguridad
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/spool/asterisk/monitor
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pbx-backend
+
+[Install]
+WantedBy=multi-user.target
